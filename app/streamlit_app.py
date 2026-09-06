@@ -11,9 +11,10 @@ A two-tab interface over the AisleGuard pipeline:
   Tab 2 "Full Pipeline"    Upload any warehouse video and run the complete
                            pipeline end to end: YOLO detection -> BoT-SORT
                            tracking -> approximate floor projection -> BRIN risk,
-                           with track-stitching, temporal smoothing, a sticky
-                           alert, and a large live verdict overlay.
+                           with track-stitching, box interpolation, temporal
+                           smoothing, a sticky alert, and a live verdict overlay.
 
+Confidence is temperature-calibrated (see models/brin/temperature.txt).
 Design language: industrial safety — dark steel base, hazard-amber accent,
 traffic-light risk colours. Memory-safe: loads only the 2 MB model and builds
 one scene at a time; it never loads the full raster dataset.
@@ -121,15 +122,27 @@ def load_yolo():
     return YOLO(str(ROOT / "models/yolo/best.pt"))
 
 
+@st.cache_data
+def load_temperature():
+    """Calibration temperature T; softmax(logits / T) gives honest confidence.
+    Defaults to 1.0 (no change) if the file is absent."""
+    try:
+        return float((ROOT / "models/brin/temperature.txt").read_text().strip())
+    except Exception:
+        return 1.0
+
+
 brin = load_brin()
+TEMPERATURE = load_temperature()
 CLASSES = ["SAFE", "CAUTION", "IMMINENT"]
 
 
 def predict_risk(agents):
-    """Rasterise a scene and return (predicted_class_index, probability_vector)."""
+    """Rasterise a scene and return (predicted_class_index, calibrated probabilities)."""
     r = rasterise(agents)
     with torch.no_grad():
-        p = F.softmax(brin(torch.tensor(r[None], dtype=torch.float32)), dim=1)[0].numpy()
+        logits = brin(torch.tensor(r[None], dtype=torch.float32))
+        p = F.softmax(logits / TEMPERATURE, dim=1)[0].numpy()   # temperature-calibrated
     return int(p.argmax()), p
 
 
@@ -267,7 +280,8 @@ with tab2:
     st.markdown(
         '<div class="panel">Upload any warehouse video. The full pipeline runs live — '
         'YOLO detection -> BoT-SORT tracking -> floor projection -> BRIN risk. Fragmented '
-        'tracks are stitched and risk is temporally smoothed.<br><br>'
+        'tracks are stitched, boxes are interpolated through brief dropouts, and risk is '
+        'temporally smoothed.<br><br>'
         '<span class="note">Floor distances are estimated from frame geometry without '
         'per-camera calibration, so risk is approximate; accurate deployment calibrates '
         'each camera.</span></div>', unsafe_allow_html=True)
@@ -289,12 +303,11 @@ with tab2:
         fps = cap.get(cv2.CAP_PROP_FPS) or 24
 
         def to_metres(cx, cy):
-            """Approximate pixel -> metre mapping (no calibration): frame spans the aisle."""
             return (cx / W) * 3.5, (1 - cy / Hh) * aisle_len
 
-        # --- track-stitching state: merge a new id into a recent nearby same-class track ---
-        STITCH_DIST, STITCH_GAP = 2.5, 25          # metres, frames
-        canon, last_seen = {}, {}                  # raw id -> canonical id ; canonical -> (frame,x,y,cls)
+        # --- track-stitching state ---
+        STITCH_DIST, STITCH_GAP = 2.5, 25
+        canon, last_seen = {}, {}
 
         def stitch(raw_id, cls, xm, ym, fidx):
             if raw_id in canon:
@@ -310,21 +323,26 @@ with tab2:
             canon[raw_id] = cid; last_seen[cid] = (fidx, xm, ym, cls)
             return cid
 
+        # --- box interpolation state ---
+        box_mem = {}            # cid -> dict(x1,y1,x2,y2, vx,vy, cls, miss)
+        GHOST_MAX = 8           # max frames to hold a vanished box
+
         slot = st.empty(); prog = st.progress(0)
-        prev = {}                          # canonical id -> (xm, ym) for velocity
-        risk_window = deque(maxlen=5)      # last 5 raw risks for temporal smoothing
-        risk_hist = []                     # smoothed risk per frame (for summary)
+        prev = {}
+        risk_window = deque(maxlen=5)
+        risk_hist = []
         stitched_ids = set()
-        hold, hold_pred = 0, 0             # sticky-alert state
+        hold, hold_pred = 0, 0
         done = 0
 
         while done < n:
             ret, frame = cap.read()
             if not ret:
                 break
-            res = yolo.track(frame, tracker="botsort.yaml", persist=True, conf=0.25, verbose=False)[0]
+            res = yolo.track(frame, tracker="botsort.yaml", persist=True, conf=0.15, verbose=False)[0]
             ann = frame.copy()
             agents = []
+            seen_cids = set()
 
             if res.boxes.id is not None:
                 for box, tid, cls in zip(res.boxes.xyxy.cpu().numpy(),
@@ -332,9 +350,10 @@ with tab2:
                                          res.boxes.cls.cpu().numpy().astype(int)):
                     x1, y1, x2, y2 = box.astype(int)
                     kind = "person" if res.names[cls] == "person" else "forklift"
-                    xm, ym = to_metres((x1 + x2) / 2, y2)          # bottom-centre = ground point
-                    cid = stitch(int(tid), kind, xm, ym, done)      # stitched id
-                    stitched_ids.add(cid)
+                    xm, ym = to_metres((x1 + x2) / 2, y2)
+                    cid = stitch(int(tid), kind, xm, ym, done)
+                    stitched_ids.add(cid); seen_cids.add(cid)
+
                     vx = vy = 0.0
                     if cid in prev:
                         vx = (xm - prev[cid][0]) * fps
@@ -342,6 +361,8 @@ with tab2:
                     prev[cid] = (xm, ym)
                     agents.append({"cls": kind, "x": xm, "y": ym,
                                    "vx": np.clip(vx, -5, 5), "vy": np.clip(vy, -5, 5)})
+
+                    # draw the real (solid) box
                     disp = cid.replace("person", "P").replace("forklift", "F")
                     col = (77, 158, 255) if kind == "forklift" else (46, 194, 107)
                     cv2.rectangle(ann, (x1, y1), (x2, y2), col, 2)
@@ -349,16 +370,44 @@ with tab2:
                     cv2.rectangle(ann, (x1, y1 - 22), (x1 + len(lbl) * 10, y1), col, -1)
                     cv2.putText(ann, lbl, (x1 + 3, y1 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (20, 22, 28), 2)
 
+                    # remember box + pixel velocity for interpolation
+                    if cid in box_mem:
+                        pvx_px, pvy_px = x1 - box_mem[cid]["x1"], y1 - box_mem[cid]["y1"]
+                    else:
+                        pvx_px = pvy_px = 0
+                    box_mem[cid] = dict(x1=x1, y1=y1, x2=x2, y2=y2,
+                                        vx=pvx_px, vy=pvy_px, cls=kind, miss=0)
+
+            # --- ghost boxes for tracks not seen this frame ---
+            for cid, m in list(box_mem.items()):
+                if cid in seen_cids:
+                    continue
+                m["miss"] += 1
+                if m["miss"] > GHOST_MAX:
+                    del box_mem[cid]
+                    continue
+                k = m["miss"]
+                gx1, gy1 = int(m["x1"] + m["vx"] * k), int(m["y1"] + m["vy"] * k)
+                gx2, gy2 = int(m["x2"] + m["vx"] * k), int(m["y2"] + m["vy"] * k)
+                col = (77, 158, 255) if m["cls"] == "forklift" else (46, 194, 107)
+                # dashed ghost box (clearly interpolated, not a real detection)
+                for gx in range(gx1, gx2, 12):
+                    cv2.line(ann, (gx, gy1), (min(gx + 6, gx2), gy1), col, 2)
+                    cv2.line(ann, (gx, gy2), (min(gx + 6, gx2), gy2), col, 2)
+                for gy in range(gy1, gy2, 12):
+                    cv2.line(ann, (gx1, gy), (gx1, min(gy + 6, gy2)), col, 2)
+                    cv2.line(ann, (gx2, gy), (gx2, min(gy + 6, gy2)), col, 2)
+                cv2.putText(ann, f"{m['cls']} (tracking)", (gx1 + 3, gy1 - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
+
             has_person = any(a["cls"] == "person" for a in agents)
             has_fork = any(a["cls"] == "forklift" for a in agents)
             raw_pred, _ = predict_risk(agents) if (has_person and has_fork) else (0, None)
 
-            # temporal smoothing: majority vote over the last 5 frames
             risk_window.append(raw_pred)
             smooth_pred = Counter(risk_window).most_common(1)[0][0]
             risk_hist.append(smooth_pred)
 
-            # sticky alert: hold an alert visible for 15 frames after it fires
             if smooth_pred >= 1 and smooth_pred >= hold_pred:
                 hold, hold_pred = 60, smooth_pred
             if hold > 0:
@@ -369,7 +418,6 @@ with tab2:
             else:
                 show_pred, held = smooth_pred, False
 
-            # top status bar (auto-scaled font so text never crops)
             cv2.rectangle(ann, (0, 0), (ann.shape[1], 44), RISK_BGR[show_pred], -1)
             tag = "  * ALERT" if held and show_pred >= 1 else ""
             txt = f"RISK: {CLASSES[show_pred]}"
@@ -378,7 +426,6 @@ with tab2:
             fscale = max(0.5, min(0.9, ann.shape[1] / 900.0))
             cv2.putText(ann, txt + tag, (12, 31), cv2.FONT_HERSHEY_SIMPLEX, fscale, (255, 255, 255), 2)
 
-            # large live verdict overlay burned into the frame (great for recording)
             if show_pred >= 1 and has_person and has_fork:
                 H_img, W_img = ann.shape[:2]
                 band_h = int(H_img * 0.14)
@@ -392,7 +439,6 @@ with tab2:
                 cv2.putText(ann, big, ((W_img - tw) // 2, y0 + (band_h + th) // 2),
                             cv2.FONT_HERSHEY_DUPLEX, bscale, (255, 255, 255), 3)
 
-            # side-by-side: annotated video + live floor projection
             fig, ax = plt.subplots(figsize=(3.0, 5.0))
             fig.patch.set_facecolor(PANEL); ax.set_facecolor("#0f1218")
             ax.set_xlim(-0.3, 3.8); ax.set_ylim(-0.5, aisle_len + 0.5)
@@ -422,7 +468,6 @@ with tab2:
 
         cap.release()
 
-        # ---- summary ----
         n_fork = len({c for c in stitched_ids if c.startswith("forklift")})
         n_ped = len({c for c in stitched_ids if c.startswith("person")})
         n_imm = sum(1 for r in risk_hist if r == 2)
@@ -444,5 +489,6 @@ with tab2:
 st.markdown(
     '<div class="footer">BRIN — custom residual CNN, 491k parameters, trained from scratch on '
     '6-channel bird\'s-eye velocity rasters. 93% collision recall vs 0% for a naive baseline. '
-    'Detection trained on 23k real warehouse images (forklift mAP@50 0.94).</div>',
+    'Detection trained on 23k real warehouse images (forklift mAP@50 0.94). '
+    'Confidence is temperature-calibrated.</div>',
     unsafe_allow_html=True)
