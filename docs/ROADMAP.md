@@ -4,14 +4,15 @@
 
 The full ten-stage pipeline is complete and demonstrable end to end:
 
-- [x] YOLOv11 detection (2 classes, forklift mAP@50 0.94)
+- [x] YOLOv11 detection (2 classes, mAP50 0.916 overall)
 - [x] BoT-SORT tracking with persistent IDs
 - [x] Homography → metric floor projection
 - [x] Metric trajectory corpus
 - [x] TTC / PET physics conflict metrics
-- [x] Procedural conflict simulator (~400k labelled timesteps)
+- [x] Procedural conflict simulator (2,000 scenarios, 160k labelled frames)
 - [x] Bird's-eye velocity rasteriser
-- [x] BRIN custom CNN (92.7% acc, 93% IMMINENT recall, beats baseline 93-vs-0)
+- [x] BRIN custom CNN (trained; not yet properly evaluated)
+- [ ] BRIN evaluation: scenario-level split and comparison against the time-to-collision rule
 - [x] Grad-CAM explainability
 - [x] Two-tab Streamlit demo (interactive + live video)
 

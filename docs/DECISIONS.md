@@ -106,17 +106,27 @@ e.g. BoxMOT/OSNet) is documented as future work, not implemented for V1.
 BRIN (custom residual CNN, 491k params) is trained from scratch because the input
 modality — signed velocity rasters — has no pretrained weights; ImageNet features
 are meaningless on a metres-per-second channel. First run at lr=1e-3 was unstable
-(per-class recall lurched between epochs). Fixed with lr=3e-4 + CosineAnnealingLR
-+ class-weighted cross-entropy. Final: 92.7% val accuracy, per-class recall
-SAFE 0.92 / CAUTION 0.91 / IMMINENT 0.93. Trained on Kaggle GPU (local Mac cannot
-hold the dataset). Optuna was evaluated but hand-tuning proved sufficient.
+(per-class recall lurched between epochs). Changed to lr=3e-4 + CosineAnnealingLR
++ class-weighted cross-entropy. This helped but did not fully fix it: epochs 5, 9,
+10, 11 and 14 still collapsed to predicting almost everything as IMMINENT, and the
+last epochs were stable mainly because the cosine schedule had shrunk the learning
+rate. No accuracy figure is recorded here, because validation used a random
+frame-level split that leaks frames from the same scenario (see ADR-015).
+Trained on Kaggle GPU (local Mac cannot hold the dataset). Optuna was evaluated
+but hand-tuning was used.
 
-## ADR-015: Baseline comparison as the headline result
-BRIN is compared against the naive always-SAFE classifier: baseline scores 63.1%
-accuracy but 0% IMMINENT recall (catches no collisions); BRIN scores 92.7%
-accuracy and 93% IMMINENT recall. This proves (a) accuracy is the wrong metric on
-imbalanced safety data, and (b) the learned network captures conflict structure a
-trivial model cannot. The 93-vs-0 gap is the core justification for the model.
+## ADR-015: How BRIN should be evaluated (revised)
+The first version of this record used a comparison with the always-SAFE
+classifier as the headline result. That comparison shows little: a classifier
+that never predicts a collision is not a real baseline, and the validation split
+was random over frames, so near-identical frames from one scenario sat in both
+train and validation.
+
+Because the labels come from a time-to-collision and distance rule (IMMINENT:
+under 1.5 s and under 4 m), BRIN is learning to imitate that rule. The right
+comparison is the rule itself, on a validation set split by scenario. Until that
+is done, no accuracy or recall figure for BRIN is reported. Real near-miss labels
+are needed before any claim about real-world performance.
 
 ## ADR-016: Grad-CAM for explainability (Phase 9)
 Grad-CAM hooks on model.res3.conv2. On an IMMINENT scene the heatmap concentrates

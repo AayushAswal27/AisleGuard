@@ -30,9 +30,10 @@ sources). Each used different class names, index orders, and annotation formats.
 - 23,778 images
 - ~65,000 person instances, ~8,600 forklift instances (≈7.6 : 1)
 
-The class imbalance is expected — people are far more common in the footage than
-forklifts — and the forklift metric (mAP@50 = 0.94) is tracked specifically because
-it is the rarer, safety-critical class.
+The class imbalance is expected, since people are far more common in the footage
+than forklifts. The detector reaches 0.916 mAP50 overall (both classes together);
+per-class numbers were not logged, so forklift-only performance is not known yet.
+It is worth tracking separately, because forklifts are the rarer class.
 
 ## Note on conflict data
 

@@ -25,7 +25,7 @@ Camera frame
 ### [1] Detection
 YOLOv11-s, two classes (`person`, `forklift`), trained on a merged, deduplicated
 23,778-image dataset (see `DATASET.md`). Output per frame: bounding boxes with
-class and confidence. Forklift mAP@50 = 0.94.
+class and confidence. mAP50 = 0.916 overall (per-class numbers not logged).
 
 ### [2] Tracking
 BoT-SORT (Kalman motion model + appearance embedding) assigns a persistent ID to

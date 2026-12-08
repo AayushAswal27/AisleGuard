@@ -488,7 +488,8 @@ with tab2:
 # ---- footer ----
 st.markdown(
     '<div class="footer">BRIN — custom residual CNN, 491k parameters, trained from scratch on '
-    '6-channel bird\'s-eye velocity rasters. 93% collision recall vs 0% for a naive baseline. '
-    'Detection trained on 23k real warehouse images (forklift mAP@50 0.94). '
+    '6-channel bird\'s-eye velocity rasters, trained on simulated scenes labelled by a '
+    'time-to-collision rule and not yet evaluated on real near-misses. '
+    'Detection: YOLO11s fine-tuned on 23,778 warehouse images (mAP50 0.916). '
     'Confidence is temperature-calibrated.</div>',
     unsafe_allow_html=True)

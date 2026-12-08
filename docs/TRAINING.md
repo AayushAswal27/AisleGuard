@@ -13,10 +13,13 @@ so training from scratch is the correct choice — not a shortcut.
 ## Data
 
 - Source: the procedural simulator (see `ARCHITECTURE.md`, stage 6).
-- ~400,000 labelled timesteps, each a (6, 64, 64) raster.
+- 160,000 labelled frames (2,000 scenarios x 80 frames), each a (6, 64, 64) raster.
 - Class balance: SAFE ~64% / IMMINENT ~26% / CAUTION ~10%.
-- Split: train / validation held out at the scenario level (no timestep leakage
-  between a scenario's frames across the split).
+- Split: a random 85/15 split over individual frames (`random_split` in the
+  notebook). This is not a scenario-level split: frames 0.1 s apart from the same
+  scenario end up on both sides, so validation scores are optimistic. The saved
+  `bev_dataset.npz` has no scenario id, so it has to be regenerated to split by
+  scenario.
 
 The full uncompressed raster dataset is ~15.7 GB, so training runs on Kaggle GPU;
 the dataset is never loaded on the development laptop.
@@ -54,24 +57,22 @@ Training loop is the standard `zero_grad → forward → loss → backward → s
 
 ## Results
 
-| Model | Accuracy | IMMINENT recall |
-|---|---|---|
-| Naive baseline (always SAFE) | 63.1% | 0% |
-| **BRIN** | **92.7%** | **93%** |
+No accuracy figure is reported here on purpose. The validation split leaks (see
+Data above), and the only baseline run so far is "always SAFE", which never
+predicts a collision. The labels come from a time-to-collision and distance rule
+(IMMINENT: under 1.5 s and under 4 m), so the CNN is learning to imitate that
+rule, and the rule itself is the baseline it should be compared with.
 
-Per-class recall: SAFE 0.92 / CAUTION 0.91 / IMMINENT 0.93.
+The training log also shows the instability was not fully fixed by the lower
+learning rate: epochs 5, 9, 10, 11 and 14 collapsed to predicting almost
+everything as IMMINENT.
 
-The metric that matters for a safety system is **IMMINENT recall** — the fraction of
-real collisions caught. Accuracy alone is misleading on imbalanced data: the naive
-baseline scores a plausible-looking 63% while catching zero collisions.
+## What a fair evaluation needs
 
-## Why the baseline comparison matters
-
-If BRIN were merely re-deriving the TTC formula it was trained on, it would only
-match a physics baseline. Instead it beats a trivial baseline by 93 points on
-collision recall — evidence that it learned conflict structure from motion patterns,
-not a memorised shortcut. Grad-CAM (stage 9) corroborates this: attention
-concentrates on the collision zone between the two agents.
+- Regenerate the dataset with a scenario id and split by scenario.
+- Score the time-to-collision rule on the same validation scenes as a baseline.
+- Report per-class recall for both, and eventually test on real near-miss
+  footage.
 
 ## Reproducing
 

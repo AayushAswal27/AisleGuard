@@ -1,10 +1,10 @@
 # AisleGuard — Forklift–Pedestrian Conflict Prediction
 
-**Forecasting warehouse collisions ~2 seconds before they happen, from a single fixed camera.**
+**Detects forklifts and people in a fixed warehouse camera, maps them onto the floor in metres, and estimates whether they are on a collision course.**
 
-AisleGuard reframes warehouse safety from *detection* ("there is a forklift and a person") to *forecasting* ("these two are on a collision course"). It projects a standard CCTV feed into real metric floor-space, then uses a custom convolutional network — trained from scratch on bird's-eye velocity rasters — to predict whether a forklift and pedestrian are heading into conflict.
+Most warehouse safety demos stop at "there is a forklift and a person". AisleGuard goes one step further: it tracks both, projects them onto the floor plan, and estimates collision risk from their positions and velocities.
 
-> **Headline result:** on held-out simulated conflicts, the model catches **93% of imminent collisions** versus **0%** for a naive always-safe baseline — while keeping 92.7% overall accuracy.
+> **Results in short:** the person/forklift detector (YOLO11s, fine-tuned) reaches 0.916 mAP50 and 0.692 mAP50-95 on its validation set. The collision-risk CNN is trained on simulated scenes labelled by a time-to-collision rule, and it has not yet been evaluated in a way that supports an accuracy claim. See "Risk model: what the numbers do and don't show" below.
 
 ---
 
@@ -38,7 +38,7 @@ Most computer-vision safety projects stop at per-frame detection. But a struck-b
 [5] TTC / PET labelling -------> physics-based conflict labels
      |
      v
-[6] Procedural simulator ------> 400k labelled conflict scenarios
+[6] Procedural simulator ------> 2,000 scenarios, 160k labelled frames
      |
      v
 [7] BEV rasteriser ------------> (6, 64, 64) velocity rasters
@@ -53,26 +53,44 @@ Most computer-vision safety projects stop at per-frame detection. But a struck-b
 [10] Streamlit demo -----------> interactive + live-video interface
 ```
 
-### The core idea: physics labels, the network predicts
+### How the risk labels are made
 
-Time-to-collision (TTC) physics is used to **label** the training data — it is *never called at inference*. At prediction time, BRIN reads the raw bird's-eye raster alone and forecasts risk. This is what lets it generalise to motion a constant-velocity formula can't capture (hesitation, curved approaches), and it's why the network beats a trivial baseline by 93 points rather than merely matching a physics baseline.
+Real forklift-pedestrian near-misses can't be staged, so the risk model is trained on simulated scenes. Each scene is labelled by a fixed rule on the closest person-forklift pair, assuming both keep their current velocity:
+
+- **IMMINENT**: time to collision under 1.5 s and distance under 4 m
+- **CAUTION**: time to collision under 3 s and distance under 8 m
+- **SAFE**: everything else
+
+The rule is only used to make labels; at inference the CNN reads the bird's-eye raster on its own. Because the labels come from that rule, the CNN is learning to imitate it. It can't be shown to do better than the rule on these labels, and it hasn't been compared against the rule yet.
 
 ---
 
-## BRIN — the model
+## Detection results
+
+YOLO11s fine-tuned for 40 epochs on a merged set of five public warehouse and logistics datasets (23,778 images, two classes: person and forklift). Duplicate images were removed with perceptual hashing before the train/validation split.
+
+| Precision | Recall | mAP50 | mAP50-95 |
+|---|---|---|---|
+| 0.900 | 0.861 | 0.916 | 0.692 |
+
+Numbers are from the final epoch, which was also the best one (`outputs/reports/training/results.csv`).
+
+## BRIN — the risk model
 
 **B**ird's-eye **R**isk **I**nference **N**etwork: a custom residual CNN, ~491k parameters, trained **from scratch**.
 
 Why from scratch? The input is a **6-channel velocity raster** (person/forklift occupancy + signed x/y velocities in m/s). No pretrained weights exist for this modality — ImageNet features are built for RGB photographs and carry no information about a metres-per-second channel. Transfer learning is conceptually inapplicable, so training from scratch is the *correct* choice, not a shortcut.
 
-| | Accuracy | IMMINENT recall (collisions caught) |
-|---|---|---|
-| Naive baseline (always SAFE) | 63.1% | **0%** |
-| **BRIN** | **92.7%** | **93%** |
+### Risk model: what the numbers do and don't show
 
-Per-class recall: SAFE 0.92 / CAUTION 0.91 / IMMINENT 0.93.
+The training notebook reports high validation accuracy and IMMINENT recall for BRIN, but I don't think those numbers mean much yet, for two reasons:
 
-Grad-CAM confirms the network attends to the **collision zone between the two agents**, not a dataset shortcut — and because the input is in metric floor-space, the explanation overlays directly onto the real floor.
+1. **The validation split leaks.** The 160,000 training rasters come from 2,000 simulated scenarios of 80 frames each, 0.1 s apart. They were split at random frame by frame, so nearly identical frames from the same scenario are in both training and validation.
+2. **The only baseline is "always SAFE".** A model that beats a classifier that never predicts a collision doesn't show much. The obvious comparison is the labelling rule itself, which would score close to perfectly on these labels, and that comparison hasn't been run.
+
+To get a meaningful number, the split needs to be by scenario, the CNN needs to be compared with the time-to-collision rule, and eventually it needs real near-miss labels.
+
+On a hand-made test scene, Grad-CAM highlights the area between the two agents. That is one example, not a systematic check.
 
 ---
 
@@ -84,7 +102,7 @@ A two-tab Streamlit app:
 
 **Tab 2 — Full Pipeline (Video).** Upload any warehouse video and watch the complete pipeline run: YOLO detection -> BoT-SORT tracking -> floor projection -> BRIN risk, with the annotated video and a live bird's-eye reconstruction side by side. Track-stitching merges fragmented IDs and predictions are temporally smoothed for a steady readout.
 
-On a random warehouse clip it had never seen, the pipeline detected a forklift approaching a worker and flagged **IMMINENT** — a real near-miss caught end-to-end.
+On one warehouse clip it had not seen before, the pipeline detected a forklift approaching a worker and flagged IMMINENT. That clip used the approximate, uncalibrated floor scaling described below, so it is a demo, not an evaluation.
 
 ---
 
@@ -144,7 +162,8 @@ Full rationale in [`docs/DECISIONS.md`](docs/DECISIONS.md) (16 ADRs). Highlights
 - **Per-camera calibration.** Accurate metric risk requires calibrating each camera's homography. The video demo uses an approximate frame-geometry scaling for uncalibrated footage, so its floor distances are estimates — clearly labelled as such in the UI.
 - **Detection dropout on motion blur.** Fast, dimly-lit forklifts are occasionally missed on individual frames; when either agent isn't detected the system reports SAFE (fails visible-safe, not false-positive). Fine-tuning the detector on more real warehouse footage would address this.
 - **ID fragmentation.** Occlusion behind racks can split one track into several IDs. The demo mitigates this with lightweight track-stitching; a production system would add appearance-based re-identification.
-- **Simulator-trained risk.** BRIN is trained on simulated conflicts. A real deployment would fine-tune on labelled real-world near-misses.
+- **Simulator-trained risk.** BRIN is trained on simulated conflicts labelled by a constant-velocity time-to-collision rule, and validated on a random frame-level split. It needs a scenario-level split, a comparison against the rule, and real near-miss labels before its accuracy can be trusted.
+- **Training was unstable.** Even after lowering the learning rate to 3e-4, five of the 20 epochs collapsed to predicting almost everything as IMMINENT. The last epochs were stable because the cosine schedule had shrunk the learning rate.
 
 ---
 
